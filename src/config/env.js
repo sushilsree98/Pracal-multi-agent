@@ -39,6 +39,15 @@ function parseAgentTrace(raw) {
 
 const agentTrace = parseAgentTrace(process.env.AGENT_TRACE);
 
+const maxSimulationConcurrency = Number.parseInt(
+  process.env.MAX_SIMULATION_CONCURRENCY ?? "2",
+  10,
+);
+const maxSimulationQueueSize = Number.parseInt(
+  process.env.MAX_SIMULATION_QUEUE_SIZE ?? "20",
+  10,
+);
+
 export const env = {
   port: Number.isFinite(port) ? port : 4100,
   nodeEnv,
@@ -53,4 +62,12 @@ export const env = {
   backendWebhookUrl,
   webhookSecret,
   agentTrace,
+  maxSimulationConcurrency:
+    Number.isFinite(maxSimulationConcurrency) && maxSimulationConcurrency > 0
+      ? maxSimulationConcurrency
+      : 2,
+  maxSimulationQueueSize:
+    Number.isFinite(maxSimulationQueueSize) && maxSimulationQueueSize > 0
+      ? maxSimulationQueueSize
+      : 20,
 };

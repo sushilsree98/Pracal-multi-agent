@@ -1,11 +1,39 @@
 import { env } from "../config/env.js";
 import { runSimulationJob } from "../agents/runSimulation.js";
+import { createRunPublisher } from "../services/pubnubPublisher.js";
+import { getQueue } from "../queue/jobQueue.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("simulateController");
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// ── Singleton queue + PubNub position broadcasting ────────────────────
+
+const queue = getQueue({
+  maxConcurrency: env.maxSimulationConcurrency,
+  maxQueueSize: env.maxSimulationQueueSize,
+});
+
+/**
+ * Map of simulationId → PubNub publisher so we can broadcast queue-position
+ * updates to the correct channel even while the job is still waiting.
+ * @type {Map<string, ReturnType<typeof createRunPublisher>>}
+ */
+const publisherMap = new Map();
+
+// When positions shift (a job starts/finishes), notify every waiting job's channel.
+queue.onPositionChange((updates) => {
+  for (const { simulationId, position } of updates) {
+    const pub = publisherMap.get(simulationId);
+    if (pub) {
+      void pub
+        .publish({ type: "queue.position", data: { position } })
+        .catch(() => {});
+    }
+  }
+});
 
 /**
  * POST /simulate — internal only (CRUD server).
@@ -76,10 +104,68 @@ export async function startSimulation(req, res) {
     mediaUid: mediaUid || null,
   };
 
-  void runSimulationJob(job).catch((e) => {
-    const msg = e instanceof Error ? e.message : String(e);
-    log.error(`unhandled simulation error: ${msg}`);
-  });
+  // Create a PubNub publisher early so we can send queue.position events
+  // before the simulation pipeline actually starts.
+  const pub = createRunPublisher(env, channel, simulationId, userUid);
+  publisherMap.set(simulationId, pub);
 
-  return res.status(202).json({ ok: true, accepted: true, simulation_id: simulationId });
+  const runFn = async () => {
+    try {
+      await runSimulationJob(job);
+    } finally {
+      publisherMap.delete(simulationId);
+    }
+  };
+
+  try {
+    const { position, queueDepth } = queue.enqueue(simulationId, job, runFn);
+
+    // If the job is queued (not running immediately), send an initial position event.
+    if (position > 0) {
+      void pub
+        .publish({ type: "queue.position", data: { position } })
+        .catch(() => {});
+    }
+
+    return res.status(202).json({
+      ok: true,
+      accepted: true,
+      simulation_id: simulationId,
+      queue_position: position,
+      queue_depth: queueDepth,
+    });
+  } catch (err) {
+    publisherMap.delete(simulationId);
+    const statusCode = err.statusCode ?? 500;
+    const msg = err instanceof Error ? err.message : "Failed to enqueue simulation";
+    log.error(`enqueue error: ${msg}`);
+    return res.status(statusCode).json({ error: msg });
+  }
+}
+
+/**
+ * GET /simulate/:id/status — queue position check.
+ */
+export async function getSimulationQueueStatus(req, res) {
+  const rawId = req.params?.id;
+  if (typeof rawId !== "string" || !rawId.trim() || !UUID_RE.test(rawId.trim())) {
+    return res.status(400).json({ error: "Invalid id" });
+  }
+
+  const token = (req.headers["x-internal-token"] ?? "").trim();
+  if (!env.internalToken || token !== env.internalToken) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  const id = rawId.trim();
+  const position = queue.getPosition(id);
+  const stats = queue.getStats();
+
+  return res.status(200).json({
+    simulation_id: id,
+    queue_position: position,
+    queue_running: stats.running,
+    queue_waiting: stats.waiting,
+    queue_total: stats.total,
+  });
 }
